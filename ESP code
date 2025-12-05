@@ -1,0 +1,115 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <WiFiManager.h>   // WiFi configuration portal
+
+// ------------------- SERVER URL -------------------
+// Your exact Render URL (MUST end with /scan)
+const char* SERVER_URL = "https://rfid-quiz-game.onrender.com/scan";
+
+// ------------------- RFID PINS (NODEMCU) -------------------
+// SDA (SS) -> D1
+// RST      -> D2
+#define SS_PIN  D1
+#define RST_PIN D2
+
+MFRC522 rfid(SS_PIN, RST_PIN);
+WiFiClientSecure secureClient;
+
+// Convert UID bytes -> HEX string like "35278F02"
+String uidToHex(MFRC522::Uid *uid) {
+  String out = "";
+  for (byte i = 0; i < uid->size; i++) {
+    if (uid->uidByte[i] < 0x10) out += "0";
+    out += String(uid->uidByte[i], HEX);
+  }
+  out.toUpperCase();
+  return out;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.println();
+  Serial.println("Booting RFID Quiz with WiFiManager...");
+
+  // ------------------- WIFI MANAGER SETUP -------------------
+  WiFiManager wm;
+
+  // ⚠ Only for testing to clear old WiFi (comment this in product)
+  // wm.resetSettings();
+
+  // Try saved WiFi. If it fails, start AP "RFID-QUIZ-SETUP"
+  if (!wm.autoConnect("RFID-QUIZ-SETUP")) {
+    Serial.println("❌ Failed to connect via WiFiManager, restarting...");
+    delay(2000);
+    ESP.restart();
+  }
+
+  Serial.println("✅ Connected to WiFi!");
+  Serial.print("IP address: ");
+  Serial.println(WiFi.localIP());
+
+  // ------------------- HTTPS CLIENT -------------------
+  // For demo/project: disable certificate validation
+  secureClient.setInsecure();
+
+  // ------------------- RFID INIT -------------------
+  SPI.begin();
+  rfid.PCD_Init();
+  Serial.println("✅ RFID initialized. Tap a card...");
+}
+
+void loop() {
+  // Keep WiFi alive – if it drops, try to reconnect with saved credentials
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("⚠ WiFi lost, reconnecting...");
+    WiFi.reconnect();
+    delay(1000);
+    return;
+  }
+
+  // Check for new card
+  if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) {
+    delay(50);
+    return;
+  }
+
+  // Get UID as hex string
+  String uidStr = uidToHex(&rfid.uid);
+  Serial.print("🎴 Card UID: ");
+  Serial.println(uidStr);
+
+  // Build JSON body: {"uid":"XXXX"}
+  String json = "{\"uid\":\"" + uidStr + "\"}";
+  Serial.print("📤 Sending JSON: ");
+  Serial.println(json);
+
+  // ------------------- HTTP POST TO FLASK SERVER -------------------
+  HTTPClient http;
+
+  if (http.begin(secureClient, SERVER_URL)) {
+    http.addHeader("Content-Type", "application/json");
+
+    int httpCode = http.POST(json);
+    Serial.print("🌐 HTTP Response code: ");
+    Serial.println(httpCode);
+
+    String response = http.getString();
+    Serial.println("📥 Server reply: " + response);
+
+    http.end();
+  } else {
+    Serial.println("❌ Failed to start HTTP connection to server.");
+  }
+
+  // Stop reading this card
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  // Small delay to avoid multiple reads of same tap
+  delay(500);
+}
